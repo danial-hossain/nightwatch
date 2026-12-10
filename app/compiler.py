@@ -1,30 +1,15 @@
-<<<<<<< HEAD
-=======
-<<<<<<< Updated upstream
-# owner: B
-=======
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 import asyncio
 import copy
 import hashlib
 import json
-<<<<<<< HEAD
-import os
-from pathlib import Path
-=======
 import logging
 import os
 from pathlib import Path
 import time
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-<<<<<<< HEAD
-=======
->>>>>>> Stashed changes
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 
 from app.contracts import CompileError, CompiledRule
 from app.keywords import (
@@ -39,26 +24,6 @@ from app.keywords import (
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-<<<<<<< HEAD
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-_COMPILE_DEADLINE_SECONDS = 6.5
-_RETRY_MIN_REMAINING_SECONDS = 2.0
-_COMPILED_CACHE: dict[str, dict] = {}
-=======
-<<<<<<< Updated upstream
-_RULES = {
-    "R-ATO-02": {
-        "when": {
-            "all": [
-                {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
-                {"fact": "counterparty.is_new", "op": "eq", "value": True},
-                {
-                    "any": [
-                        {"fact": "event.amount", "op": "gte", "value": 50000},
-                        {"fact": "f.out_count_10m", "op": "gte", "value": 1},
-                    ]
-                },
-=======
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 _CALL_TIMEOUT_SECONDS = 8.0
 _RETRY_BACKOFF_INITIAL_SECONDS = 0.5
@@ -70,7 +35,6 @@ _COMPILED_CACHE: dict[str, dict] = {}
 _THINKING_CONFIG_UNSUPPORTED = False
 _UNAVAILABLE_MODELS: set[str] = set()
 _LOGGER = logging.getLogger(__name__)
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 _VALID_OPERATORS = {
     "eq",
     "neq",
@@ -115,7 +79,6 @@ _ATO_CONDITION = {
             "any": [
                 {"fact": "event.amount", "op": "gte", "value": 50000},
                 {"fact": "f.out_count_10m", "op": "gte", "value": 1},
-<<<<<<< HEAD
             ]
         },
     ]
@@ -133,28 +96,6 @@ _FEW_SHOT_R2_SECOND_RESULT = {
             {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
             {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
         ]
-=======
->>>>>>> Stashed changes
-            ]
-        },
-        "decision": "DECLINE",
-        "reason": "ACCOUNT_TAKEOVER",
-        "freeze": True,
-        "stop": True,
-    },
-    "R-ATO-03": {
-        "when": {
-            "all": [
-                {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
-                {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
-            ]
-        },
-<<<<<<< Updated upstream
-        "decision": "HOLD",
-        "reason": "ACCOUNT_TAKEOVER",
-        "freeze": False,
-        "stop": False,
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
     },
     "decision": "HOLD",
     "reason": "ACCOUNT_TAKEOVER",
@@ -180,18 +121,12 @@ def _system_prompt() -> str:
             _format_table("Reasons", REASONS),
             _format_table("Outcome flags", OUTCOME_FLAGS),
         )
-<<<<<<< HEAD
     )
     examples = {
         "R-1": {
             "text": _FEW_SHOT_R1_TEXT,
             "compiled": _FEW_SHOT_R1_RESULT,
         },
-=======
-        for rule_id in rule_ids
-    ]
-=======
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
         "R-2": [
             {"text": _FEW_SHOT_R2_FIRST_TEXT, "compiled": _FEW_SHOT_R1_RESULT},
             {
@@ -276,33 +211,15 @@ def _validate_compiled(data: object) -> dict:
     return data
 
 
-<<<<<<< HEAD
-async def _generate_content(client, text: str, prompt: str, deadline: float):
-=======
 async def _generate_content(
     client, text: str, prompt: str, deadline: float, model: str
 ):
     global _THINKING_CONFIG_UNSUPPORTED
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
     loop = asyncio.get_running_loop()
     remaining = deadline - loop.time()
     if remaining <= 0:
         raise TimeoutError("Compilation deadline expired")
 
-<<<<<<< HEAD
-    return await asyncio.wait_for(
-        client.aio.models.generate_content(
-            model=MODEL_NAME,
-            contents=json.dumps({"text": text}, ensure_ascii=False),
-            config=types.GenerateContentConfig(
-                system_instruction=prompt,
-                temperature=0,
-                response_mime_type="application/json",
-            ),
-        ),
-        timeout=remaining,
-    )
-=======
     include_thinking = not _THINKING_CONFIG_UNSUPPORTED
     config = types.GenerateContentConfig(
         system_instruction=prompt,
@@ -433,52 +350,10 @@ async def _request_model(
                 ) from exc
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _RETRY_BACKOFF_MAX_SECONDS)
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 
 
 async def _compile_text(
     client, text: str, digest: str, prompt: str, deadline: float
-<<<<<<< HEAD
-) -> dict:
-    try:
-        response = await _generate_content(client, text, prompt, deadline)
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        raise CompileError(
-            f"Gemini request failed ({type(exc).__name__})"
-        ) from exc
-
-    try:
-        response_text = response.text
-        if not isinstance(response_text, str):
-            raise ValueError("Gemini returned no JSON text")
-        compiled = _validate_compiled(json.loads(response_text))
-    except (json.JSONDecodeError, ValueError, TypeError) as first_error:
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining < _RETRY_MIN_REMAINING_SECONDS:
-            raise CompileError(
-                "Gemini returned invalid rule JSON and insufficient time remains to retry"
-            ) from first_error
-        try:
-            response = await _generate_content(client, text, prompt, deadline)
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            raise CompileError(
-                f"Gemini retry failed ({type(exc).__name__})"
-            ) from exc
-        try:
-            response_text = response.text
-            if not isinstance(response_text, str):
-                raise ValueError("Gemini returned no JSON text")
-            compiled = _validate_compiled(json.loads(response_text))
-        except (json.JSONDecodeError, ValueError, TypeError) as retry_error:
-            raise CompileError("Gemini returned invalid rule JSON after retry") from retry_error
-
-    _COMPILED_CACHE[digest] = copy.deepcopy(compiled)
-    return compiled
-=======
 ):
     models = [MODEL_NAME, *_fallback_models()]
     for model in models:
@@ -509,7 +384,6 @@ async def _compile_text(
             continue
 
     raise CompileError("All configured Gemini models failed or are unavailable")
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
 
 
 def _metadata(rule: object) -> tuple[str, int, bool, str]:
@@ -530,11 +404,6 @@ def _metadata(rule: object) -> tuple[str, int, bool, str]:
     return rule_id, priority, enabled, text
 
 
-<<<<<<< HEAD
-async def compile_ruleset(ruleset: dict) -> list[CompiledRule]:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _COMPILE_DEADLINE_SECONDS
-=======
 async def _compile_ruleset(ruleset: dict, deadline_s: float) -> list[CompiledRule]:
     loop = asyncio.get_running_loop()
     if (
@@ -544,7 +413,6 @@ async def _compile_ruleset(ruleset: dict, deadline_s: float) -> list[CompiledRul
     ):
         raise CompileError("deadline_s must be a positive number")
     deadline = loop.time() + deadline_s
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
     try:
         source_rules = ruleset["rules"]
         if not isinstance(source_rules, list):
@@ -589,11 +457,7 @@ async def _compile_ruleset(ruleset: dict, deadline_s: float) -> list[CompiledRul
             }
             remaining = deadline - loop.time()
             if remaining <= 0:
-<<<<<<< HEAD
-                raise CompileError("Ruleset compilation exceeded its 6.5-second deadline")
-=======
                 raise CompileError("Ruleset compilation exceeded its deadline")
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
             try:
                 gathered = await asyncio.wait_for(
                     asyncio.gather(*pending.values(), return_exceptions=True),
@@ -601,11 +465,7 @@ async def _compile_ruleset(ruleset: dict, deadline_s: float) -> list[CompiledRul
                 )
             except TimeoutError as exc:
                 raise CompileError(
-<<<<<<< HEAD
-                    "Ruleset compilation exceeded its 6.5-second deadline"
-=======
                     "Ruleset compilation exceeded its deadline"
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
                 ) from exc
             for digest, result in zip(pending, gathered):
                 if isinstance(result, BaseException):
@@ -642,8 +502,6 @@ async def _compile_ruleset(ruleset: dict, deadline_s: float) -> list[CompiledRul
             )
         )
     return compiled_rules
-<<<<<<< HEAD
-=======
 
 
 async def compile_ruleset(
@@ -657,5 +515,3 @@ async def compile_ruleset(
             "Ruleset compilation finished in %.3f seconds",
             time.perf_counter() - started,
         )
->>>>>>> Stashed changes
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)

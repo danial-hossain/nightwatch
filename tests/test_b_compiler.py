@@ -222,16 +222,12 @@ def test_rules_compile_in_parallel_and_cache_by_text(monkeypatch):
                 "system_instruction",
                 "temperature",
                 "response_mime_type",
-<<<<<<< HEAD
-            }
-=======
                 "thinking_config",
             }
             assert (
                 kwargs["config"].thinking_config.thinking_level.value.lower()
                 == "minimal"
             )
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
             calls += 1
             active += 1
             max_active = max(max_active, active)
@@ -291,14 +287,8 @@ def test_timed_out_first_call_is_not_retried(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(compiler.genai, "Client", FakeClient)
     monkeypatch.setattr(compiler, "_COMPILED_CACHE", {})
-<<<<<<< HEAD
-    monkeypatch.setattr(compiler, "_COMPILE_DEADLINE_SECONDS", 0.05)
-    with pytest.raises(compiler.CompileError):
-        asyncio.run(compile_ruleset(_rule_text("timeout-no-retry")))
-=======
     with pytest.raises(compiler.CompileError):
         asyncio.run(compile_ruleset(_rule_text("timeout-no-retry"), deadline_s=0.05))
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
     assert len(calls) == 1
 
 
@@ -332,15 +322,6 @@ def test_invalid_result_is_not_retried_without_two_seconds_left(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(compiler.genai, "Client", FakeClient)
     monkeypatch.setattr(compiler, "_COMPILED_CACHE", {})
-<<<<<<< HEAD
-    monkeypatch.setattr(compiler, "_COMPILE_DEADLINE_SECONDS", 0.05)
-    monkeypatch.setattr(compiler, "_RETRY_MIN_REMAINING_SECONDS", 0.06)
-    with pytest.raises(compiler.CompileError, match="insufficient time"):
-        asyncio.run(compile_ruleset(_rule_text("invalid-no-time")))
-    assert len(calls) == 1
-
-
-=======
     monkeypatch.setattr(compiler, "_RETRY_MIN_REMAINING_SECONDS", 0.06)
     with pytest.raises(compiler.CompileError, match="invalid rule JSON"):
         asyncio.run(compile_ruleset(_rule_text("invalid-no-time"), deadline_s=0.05))
@@ -518,4 +499,3 @@ def test_404_fallback_model_is_skipped_for_process(monkeypatch):
     assert "fallback-missing" in compiler._UNAVAILABLE_MODELS
 
 
->>>>>>> b4fe1e6 (compiler: retry 429/500/503, fallback models, 14s deadline)
