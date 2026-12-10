@@ -5,9 +5,37 @@ import httpx
 import pytest
 
 import app.main as main
+import app.session as session_module
 from app import ledger
-from app.contracts import EngineResult
+from app.contracts import CompileError, CompiledRule, EngineResult
 from app.session import SessionManager
+
+
+@pytest.fixture(autouse=True)
+def fake_compiler(monkeypatch):
+    async def compile_ruleset(ruleset):
+        version = ruleset["version"]
+        rule_ids = {"R-1": ["R-ATO-02"], "R-2": ["R-ATO-02", "R-ATO-03"]}.get(
+            version
+        )
+        if rule_ids is None:
+            raise CompileError("unsupported ruleset")
+        source_rules = {rule["id"]: rule for rule in ruleset["rules"]}
+        return [
+            CompiledRule(
+                id=rule_id,
+                priority=source_rules[rule_id]["priority"],
+                enabled=source_rules[rule_id]["enabled"],
+                when={},
+                decision="APPROVE",
+                reason="NONE",
+                freeze=False,
+                stop=False,
+            )
+            for rule_id in rule_ids
+        ]
+
+    monkeypatch.setattr(session_module.compiler, "compile_ruleset", compile_ruleset)
 
 
 def _run(coro):
@@ -412,9 +440,11 @@ def test_failed_ruleset_compilation_consumes_start_turn_and_keeps_default():
             start = _start("compile-failure")
             start["config"]["rules"]["version"] = "unsupported"
             response = await _post(client, start)
-            assert (response.status_code, response.json()) == (
-                422,
-                {"error": "COMPILATION_FAILED"},
+            assert (response.status_code, response.json()["decision"]) == (200, "ACK")
+            duplicate = await _post(client, start)
+            assert (duplicate.status_code, duplicate.json()) == (
+                response.status_code,
+                response.json(),
             )
             transfer = await _post(
                 client, _transfer("compile-failure", 2, amount=1000)
@@ -422,5 +452,154 @@ def test_failed_ruleset_compilation_consumes_start_turn_and_keeps_default():
             assert transfer.status_code == 200
             assert transfer.json()["decision"] == "APPROVE"
             assert transfer.json()["balance_after"] == 9000
+
+    _run(scenario())
+
+
+def test_start_compile_runs_in_background_and_money_waits(monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        original_compile = session_module.compiler.compile_ruleset
+
+        async def delayed_compile(ruleset):
+            started.set()
+            await release.wait()
+            return await original_compile(ruleset)
+
+        monkeypatch.setattr(
+            session_module.compiler, "compile_ruleset", delayed_compile
+        )
+        async with _client() as client:
+            start = await _post(client, _start("async-start"))
+            assert (start.status_code, start.json()["decision"]) == (200, "ACK")
+            await asyncio.wait_for(started.wait(), timeout=0.2)
+
+            non_money = await _post(client, _login("async-start", 2))
+            assert non_money.status_code == 200
+            money = asyncio.create_task(
+                _post(client, _transfer("async-start", 3, amount=1000))
+            )
+            await asyncio.sleep(0.05)
+            assert not money.done()
+            release.set()
+            response = await asyncio.wait_for(money, timeout=0.5)
+            assert response.status_code == 200
+            assert response.json()["decision"] == "APPROVE"
+
+    _run(scenario())
+
+
+def test_rules_update_ack_is_immediate_and_rules_apply_in_sequence(monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        original_compile = session_module.compiler.compile_ruleset
+        seen_rules = []
+
+        async def delayed_r2(ruleset):
+            if ruleset["version"] == "R-2":
+                started.set()
+                await release.wait()
+            return await original_compile(ruleset)
+
+        def capture_rules(rules, default, event, ctx):
+            seen_rules.append([rule.id for rule in rules])
+            return EngineResult(default["decision"], [default["reason"]], [], False, {})
+
+        monkeypatch.setattr(
+            session_module.compiler, "compile_ruleset", delayed_r2
+        )
+        monkeypatch.setattr(ledger.engine, "run_rules", capture_rules)
+        async with _client() as client:
+            await _post(client, _start("async-update"))
+            update = _event(
+                "async-update", 2, "RULES_UPDATE", rules=_ruleset("R-2")
+            )
+            response = await _post(client, update)
+            assert (response.status_code, response.json()["decision"]) == (200, "ACK")
+            duplicate = await _post(client, update)
+            assert (duplicate.status_code, duplicate.json()) == (
+                response.status_code,
+                response.json(),
+            )
+            await asyncio.wait_for(started.wait(), timeout=0.2)
+            non_money = await _post(client, _login("async-update", 3))
+            assert non_money.status_code == 200
+            money = asyncio.create_task(
+                _post(client, _transfer("async-update", 4, amount=1000))
+            )
+            await asyncio.sleep(0.05)
+            assert not money.done()
+            release.set()
+            result = await asyncio.wait_for(money, timeout=0.5)
+            assert result.status_code == 200
+            assert seen_rules == [["R-ATO-02", "R-ATO-03"]]
+
+    _run(scenario())
+
+
+def test_compile_failure_on_update_keeps_previous_rules(monkeypatch):
+    async def scenario():
+        original_compile = session_module.compiler.compile_ruleset
+        seen_rules = []
+
+        async def fail_r2(ruleset):
+            if ruleset["version"] == "unsupported":
+                raise CompileError("unsupported ruleset")
+            return await original_compile(ruleset)
+
+        def capture_rules(rules, default, event, ctx):
+            seen_rules.append([rule.id for rule in rules])
+            return EngineResult(default["decision"], [default["reason"]], [], False, {})
+
+        monkeypatch.setattr(session_module.compiler, "compile_ruleset", fail_r2)
+        monkeypatch.setattr(ledger.engine, "run_rules", capture_rules)
+        async with _client() as client:
+            await _post(client, _start("failed-update"))
+            update = _event(
+                "failed-update", 2, "RULES_UPDATE", rules=_ruleset("unsupported")
+            )
+            assert (await _post(client, update)).json()["decision"] == "ACK"
+            transfer = await _post(client, _transfer("failed-update", 3))
+            assert transfer.status_code == 200
+            assert seen_rules == [["R-ATO-02"]]
+
+    _run(scenario())
+
+
+def test_start_compile_timeout_uses_default_and_cancels_task(monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        seen_rules = []
+
+        async def delayed_compile(ruleset):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        def capture_rules(rules, default, event, ctx):
+            seen_rules.append(list(rules))
+            return EngineResult(default["decision"], [default["reason"]], [], False, {})
+
+        monkeypatch.setattr(
+            session_module, "REQUEST_BUDGET_SECONDS", 0.55
+        )
+        monkeypatch.setattr(
+            session_module.compiler, "compile_ruleset", delayed_compile
+        )
+        monkeypatch.setattr(ledger.engine, "run_rules", capture_rules)
+        async with _client() as client:
+            start = await _post(client, _start("compile-timeout"))
+            assert (start.status_code, start.json()["decision"]) == (200, "ACK")
+            await asyncio.wait_for(started.wait(), timeout=0.2)
+            transfer = await _post(client, _transfer("compile-timeout", 2))
+            assert transfer.status_code == 200
+            assert transfer.json()["decision"] == "APPROVE"
+            assert seen_rules == [[]]
+            await asyncio.wait_for(cancelled.wait(), timeout=0.2)
 
     _run(scenario())

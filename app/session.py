@@ -6,11 +6,20 @@ from typing import Any
 
 from app import compiler
 from app.contracts import CompileError, CompiledRule
-from app.ledger import AccountState, OpenHold, apply_verdict, is_money_event, process_money
+from app.ledger import (
+    MONEY_OUT,
+    AccountState,
+    OpenHold,
+    apply_verdict,
+    is_money_event,
+    process_money,
+)
 from app.validation import validate_account_references, validate_event
 
 
 Response = tuple[int, dict[str, Any]]
+REQUEST_BUDGET_SECONDS = 7.5
+RESPONSE_MARGIN_SECONDS = 0.5
 
 
 @dataclass
@@ -19,8 +28,17 @@ class RequestRecord:
     payload: str
     future: asyncio.Future[Response]
     waiting_at: float
+    deadline: float
     processing: bool = False
     response: Response | None = None
+
+
+@dataclass
+class PendingRuleset:
+    seq: int
+    event_type: str
+    default: dict[str, str]
+    task: asyncio.Task[list[CompiledRule]]
 
 
 @dataclass
@@ -32,6 +50,7 @@ class SessionState:
     gap_timeout: float
     live_rules: list[CompiledRule] = field(default_factory=list)
     live_default: dict[str, str] = field(default_factory=dict)
+    pending_rulesets: list[PendingRuleset] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
     fraud_payees: set[str] = field(default_factory=set)
     open_holds: dict[int, OpenHold] = field(default_factory=dict)
@@ -71,6 +90,7 @@ class SessionManager:
         self._registry_lock = asyncio.Lock()
 
     async def handle(self, event: dict[str, Any]) -> Response:
+        deadline = asyncio.get_running_loop().time() + REQUEST_BUDGET_SECONDS
         duplicate = await self._find_duplicate(event)
         if duplicate is not None:
             return duplicate
@@ -120,6 +140,7 @@ class SessionManager:
                     payload=payload,
                     future=loop.create_future(),
                     waiting_at=now,
+                    deadline=deadline,
                 )
                 state.records[event["seq"]] = record
                 future = record.future
@@ -194,7 +215,7 @@ class SessionManager:
                     wait_event = state.changed
 
             if record is not None:
-                response = await self._process(state, record.event)
+                response = await self._process(state, record.event, record.deadline)
                 async with state.lock:
                     record.response = response
                     record.future.set_result(response)
@@ -210,29 +231,15 @@ class SessionManager:
             except TimeoutError:
                 pass
 
-    async def _process(self, state: SessionState, event: dict[str, Any]) -> Response:
+    async def _process(
+        self, state: SessionState, event: dict[str, Any], deadline: float
+    ) -> Response:
         event_type = event["type"]
         if event_type == "SESSION_START":
-            ruleset = event["config"]["rules"]
-            try:
-                rules = await compiler.compile_ruleset(ruleset)
-            except CompileError:
-                state.live_rules = []
-                state.live_default = dict(ruleset["default"])
-                return 422, {"error": "COMPILATION_FAILED"}
-            state.live_rules = rules
-            state.live_default = dict(ruleset["default"])
-            return _ack()
+            return self._queue_ruleset(state, event, event["config"]["rules"])
 
         if event_type == "RULES_UPDATE":
-            ruleset = event["rules"]
-            try:
-                rules = await compiler.compile_ruleset(ruleset)
-            except CompileError:
-                return 422, {"error": "COMPILATION_FAILED"}
-            state.live_rules = rules
-            state.live_default = dict(ruleset["default"])
-            return _ack()
+            return self._queue_ruleset(state, event, event["rules"])
 
         if event_type == "ANALYST_VERDICT":
             apply_verdict(state, event)
@@ -242,8 +249,70 @@ class SessionManager:
             return _ack()
 
         if is_money_event(event):
+            account = state.accounts[event["account_id"]]
+            if (
+                event_type in MONEY_OUT
+                and not account.frozen
+                and account.balance >= event["amount"]
+            ):
+                await self._apply_pending_rulesets(state, deadline)
             return 200, await process_money(state, event)
         return _ack()
+
+    def _queue_ruleset(
+        self, state: SessionState, event: dict[str, Any], ruleset: dict[str, Any]
+    ) -> Response:
+        task = asyncio.create_task(compiler.compile_ruleset(ruleset))
+        task.add_done_callback(_observe_compile_exception)
+        state.pending_rulesets.append(
+            PendingRuleset(
+                seq=event["seq"],
+                event_type=event["type"],
+                default=dict(ruleset["default"]),
+                task=task,
+            )
+        )
+        return _ack()
+
+    async def _apply_pending_rulesets(
+        self, state: SessionState, deadline: float
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        while state.pending_rulesets:
+            pending = state.pending_rulesets[0]
+            try:
+                if pending.task.done():
+                    rules = pending.task.result()
+                else:
+                    remaining = (
+                        deadline - loop.time() - RESPONSE_MARGIN_SECONDS
+                    )
+                    if remaining <= 0:
+                        raise TimeoutError
+                    try:
+                        rules = await asyncio.wait_for(
+                            asyncio.shield(pending.task), timeout=remaining
+                        )
+                    except TimeoutError:
+                        pending.task.cancel()
+                        raise
+            except CompileError:
+                self._apply_compile_failure(state, pending)
+            except TimeoutError:
+                pending.task.cancel()
+                self._apply_compile_failure(state, pending)
+            else:
+                state.live_rules = rules
+                state.live_default = pending.default
+            state.pending_rulesets.pop(0)
+
+    @staticmethod
+    def _apply_compile_failure(
+        state: SessionState, pending: PendingRuleset
+    ) -> None:
+        if pending.event_type == "SESSION_START":
+            state.live_rules = []
+            state.live_default = pending.default
 
 
 def _payload_without_received_at(event: dict[str, Any]) -> str:
@@ -258,6 +327,11 @@ def _ack() -> Response:
         "matched_rules": [],
         "actions": [],
     }
+
+
+def _observe_compile_exception(task: asyncio.Task[list[CompiledRule]]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 session_manager = SessionManager()
