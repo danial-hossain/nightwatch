@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -263,7 +264,10 @@ class SessionManager:
         self, state: SessionState, event: dict[str, Any], ruleset: dict[str, Any]
     ) -> Response:
         task = asyncio.create_task(compiler.compile_ruleset(ruleset))
-        task.add_done_callback(_observe_compile_exception)
+        seq = event["seq"]
+        task.add_done_callback(
+            lambda completed, seq=seq: _observe_compile_exception(completed, seq)
+        )
         state.pending_rulesets.append(
             PendingRuleset(
                 seq=event["seq"],
@@ -288,19 +292,49 @@ class SessionManager:
                         deadline - loop.time() - RESPONSE_MARGIN_SECONDS
                     )
                     if remaining <= 0:
-                        raise TimeoutError
+                        exception = TimeoutError(
+                            "compile wait exceeded request budget"
+                        )
+                        print(
+                            f"Ruleset compilation at seq {pending.seq} timed out: "
+                            f"{type(exception).__name__}: {exception}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return
                     try:
                         rules = await asyncio.wait_for(
                             asyncio.shield(pending.task), timeout=remaining
                         )
-                    except TimeoutError:
-                        pending.task.cancel()
-                        raise
-            except CompileError:
+                    except TimeoutError as exc:
+                        if pending.task.done():
+                            pending.task.result()
+                        print(
+                            f"Ruleset compilation at seq {pending.seq} timed out: "
+                            f"{type(exc).__name__}: "
+                            f"{str(exc) or 'request wait budget exhausted'}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return
+            except CompileError as exc:
+                print(
+                    f"Ruleset compilation at seq {pending.seq} failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 self._apply_compile_failure(state, pending)
-            except TimeoutError:
-                pending.task.cancel()
-                self._apply_compile_failure(state, pending)
+                state.pending_rulesets.pop(0)
+                continue
+            except TimeoutError as exc:
+                print(
+                    f"Ruleset compilation at seq {pending.seq} failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise
             else:
                 state.live_rules = rules
                 state.live_default = pending.default
@@ -329,9 +363,19 @@ def _ack() -> Response:
     }
 
 
-def _observe_compile_exception(task: asyncio.Task[list[CompiledRule]]) -> None:
-    if not task.cancelled():
-        task.exception()
+def _observe_compile_exception(
+    task: asyncio.Task[list[CompiledRule]], seq: int
+) -> None:
+    if task.cancelled():
+        return
+    exception = task.exception()
+    if exception is not None:
+        print(
+            f"Ruleset compilation at seq {seq} failed: "
+            f"{type(exception).__name__}: {exception}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 session_manager = SessionManager()

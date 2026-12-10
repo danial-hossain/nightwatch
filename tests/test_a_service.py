@@ -434,7 +434,7 @@ def test_validation_requires_type_specific_fields(event_type):
     _run(scenario())
 
 
-def test_failed_ruleset_compilation_consumes_start_turn_and_keeps_default():
+def test_failed_ruleset_compilation_consumes_start_turn_and_keeps_default(capsys):
     async def scenario():
         async with _client() as client:
             start = _start("compile-failure")
@@ -452,6 +452,10 @@ def test_failed_ruleset_compilation_consumes_start_turn_and_keeps_default():
             assert transfer.status_code == 200
             assert transfer.json()["decision"] == "APPROVE"
             assert transfer.json()["balance_after"] == 9000
+            errors = capsys.readouterr().err
+            assert "seq 1" in errors
+            assert "CompileError" in errors
+            assert "unsupported ruleset" in errors
 
     _run(scenario())
 
@@ -568,21 +572,20 @@ def test_compile_failure_on_update_keeps_previous_rules(monkeypatch):
     _run(scenario())
 
 
-def test_start_compile_timeout_uses_default_and_cancels_task(monkeypatch):
+def test_start_compile_timeout_keeps_task_pending_for_later_event(monkeypatch, capsys):
     async def scenario():
         started = asyncio.Event()
-        cancelled = asyncio.Event()
+        release = asyncio.Event()
+        original_compile = session_module.compiler.compile_ruleset
         seen_rules = []
 
         async def delayed_compile(ruleset):
             started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.set()
+            await release.wait()
+            return await original_compile(ruleset)
 
         def capture_rules(rules, default, event, ctx):
-            seen_rules.append(list(rules))
+            seen_rules.append([rule.id for rule in rules])
             return EngineResult(default["decision"], [default["reason"]], [], False, {})
 
         monkeypatch.setattr(
@@ -600,6 +603,18 @@ def test_start_compile_timeout_uses_default_and_cancels_task(monkeypatch):
             assert transfer.status_code == 200
             assert transfer.json()["decision"] == "APPROVE"
             assert seen_rules == [[]]
-            await asyncio.wait_for(cancelled.wait(), timeout=0.2)
+            state = main.session_manager._sessions["compile-timeout"]
+            pending = state.pending_rulesets[0]
+            assert not pending.task.done()
+            assert not pending.task.cancelled()
+
+            release.set()
+            later = await _post(client, _transfer("compile-timeout", 3))
+            assert later.status_code == 200
+            assert seen_rules == [[], ["R-ATO-02"]]
+            assert not state.pending_rulesets
+            errors = capsys.readouterr().err
+            assert "seq 1" in errors
+            assert "TimeoutError" in errors
 
     _run(scenario())
